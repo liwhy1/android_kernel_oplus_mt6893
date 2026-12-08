@@ -45,6 +45,13 @@
 #endif
 
 static u32 flag_hbm;
+/*
+ * The last brightness level actually written to the panel (0x51). Used to
+ * restore the display after the fingerprint HBM burst: oplus_display_brightness
+ * is only maintained when CONFIG_OPLUS_OFP_V2 is enabled, so with that config
+ * off (mt6893_defconfig) it stays 0 and the HBM-off path used to restore DBV 4.
+ */
+static unsigned int last_bl_level;
 //EXPORT_SYMBOL(flag_hbm);
 static int esd_brightness = 1023;
 extern int is_fan53870_pmic(void);
@@ -1394,6 +1401,8 @@ static int lcm_setbacklight_cmdq(void *dsi, dcs_write_gce cb,
 	bl_tb0[2] = mapped_level & 0xFF;
 
 	esd_brightness = mapped_level;
+	if (mapped_level > 1)
+		last_bl_level = mapped_level;
 
 	pr_err("debug for display panel backlight value,func:=%s,level :=%d, mapped_level := %d\n", __func__, level, mapped_level);
 	if (mapped_level > 1) {
@@ -1611,17 +1620,36 @@ static void lcm_setbrightness(void *dsi,
 	}
 }
 
+/*
+ * Undo the fingerprint HBM burst (0x53 = 0xE0, 0x51 = 0x0FFF) and put back the
+ * brightness the user asked for. 0x53 has to leave its HBM value before the DBV
+ * is rewritten, otherwise the panel keeps the HBM gamma/ELVSS bank while showing
+ * a normal DBV - the "screen stays slightly brighter" residue.
+ */
+static void lcm_restore_backlight(void *dsi, dcs_write_gce cb, void *handle)
+{
+	unsigned int level = last_bl_level;
+
+	if (level < 4)
+		level = 4;
+
+	if (level <= BRIGHTNESS_HALF)
+		lcm_setbrightness(dsi, cb, handle, level); /* 0x53 -> 0x20 */
+
+	/* let lcm_setbacklight_cmdq() re-apply the HBM ELVSS bank above 2047 */
+	flag_hbm = 0;
+	lcm_setbacklight_cmdq(dsi, cb, handle, level);
+}
+
 static int lcm_set_hbm(void *dsi, dcs_write_gce cb,
 		void *handle, unsigned int hbm_mode)
 {
 	int i = 0;
-	int level = 0;
+
 	if (!cb)
 		return -1;
 
-	pr_err("oplus_display_brightness= %ld, hbm_mode=%u\n", oplus_display_brightness, hbm_mode);
-	if((oplus_display_brightness >= 0)&& (oplus_display_brightness < 4))
-		oplus_display_brightness = 4;
+	pr_err("lcm_set_hbm=%u, last_bl_level=%u\n", hbm_mode, last_bl_level);
 
 	if(hbm_mode == 1) {
 		//oplus_lcm_dc_backlight(dsi,cb,handle, oplus_display_brightness, 1);
@@ -1629,12 +1657,17 @@ static int lcm_set_hbm(void *dsi, dcs_write_gce cb,
 			cb(dsi, handle, lcm_finger_HBM_on_setting[i].para_list, lcm_finger_HBM_on_setting[i].count);
 		}
 	} else if (hbm_mode == 0) {
-		//level = oplus_lcm_dc_backlight(dsi,cb,handle, oplus_display_brightness, 0);
-		if((oplus_display_brightness > 0)&& (oplus_display_brightness < 4))
-			oplus_display_brightness = 4;
-		lcm_setbrightness(dsi, cb, handle, oplus_display_brightness);  //level
-		printk("[soso] %s : %d ! backlight %d !\n",__func__, hbm_mode, level);
+		lcm_restore_backlight(dsi, cb, handle);
 	}
+
+	/*
+	 * Keep the HBM state reported by DSI_HBM_GET_STATE in sync with the
+	 * panel. It was left false here, so mtk_drm_setbacklight() did not take
+	 * its "hbm is en, backlight is forbidden" path and a brightness write
+	 * during FOD changed DBV while 0x53 stayed 0xE0.
+	 */
+	if (local_lcm_ctx)
+		local_lcm_ctx->hbm_en = (hbm_mode == 1);
 
 	return 0;
 }
@@ -1651,7 +1684,7 @@ static int panel_hbm_set_cmdq(struct drm_panel *panel, void *dsi,
 	if (ctx->hbm_en == en)
 		goto done;
 
-	pr_err("debug for oplus_display_brightness= %ld, en=%u\n", oplus_display_brightness, en);
+	pr_err("debug for panel_hbm_set_cmdq en=%u, last_bl_level=%u\n", en, last_bl_level);
 
 	if(en == 1) {
 		//oplus_lcm_dc_backlight(dsi,cb,handle, oplus_display_brightness, 1);
@@ -1659,15 +1692,7 @@ static int panel_hbm_set_cmdq(struct drm_panel *panel, void *dsi,
 			cb(dsi, handle, lcm_finger_HBM_on_setting[i].para_list, lcm_finger_HBM_on_setting[i].count);
 		}
 	} else if (en == 0) {
-		if((oplus_display_brightness > 0)&& (oplus_display_brightness < 4))
-			oplus_display_brightness = 4;
-		lcm_setbrightness(dsi, cb, handle, oplus_display_brightness);
-		if (oplus_display_brightness <= BRIGHTNESS_HALF)
-			flag_hbm = 0;
-		else
-			flag_hbm = 1;
-		lcm_setbacklight_cmdq(dsi, cb, handle, oplus_display_brightness);
-		printk("[soso] %s : %d !  backlight %d !\n",__func__, en, oplus_display_brightness);
+		lcm_restore_backlight(dsi, cb, handle);
 	}
 	lcdinfo_notify(1, &en);
 		ctx->hbm_en = en;
