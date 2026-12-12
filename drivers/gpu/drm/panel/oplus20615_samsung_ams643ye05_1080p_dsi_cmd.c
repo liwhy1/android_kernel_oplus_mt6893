@@ -52,6 +52,7 @@ static u32 flag_hbm;
  * off (mt6893_defconfig) it stays 0 and the HBM-off path used to restore DBV 4.
  */
 static unsigned int last_bl_level;
+static unsigned int last_input_level = 0xFFFF;
 //EXPORT_SYMBOL(flag_hbm);
 static int esd_brightness = 1023;
 extern int is_fan53870_pmic(void);
@@ -98,6 +99,8 @@ __attribute__((weak)) void lcd_tp_refresh_switch(int fps)
 #define LCM_BRIGHTNESS_TYPE 2
 /*#ifdef OPLUS_BUG_STABILITY*/
 #define SILKY_MAX_NORMAL_BRIGHTNESS   8191
+#define BRIGHTNESS_IN_MAX	10239
+#define BRIGHTNESS_HBM_MIN	3327
 #include "../oplus/oplus_display_panel_power.h"
 extern int oplus_export_drm_panel(struct drm_panel *panel_node);
 extern int fan53870_ldo1_regmap_read(void);
@@ -1374,71 +1377,103 @@ static int panel_doze_post_disp_off(void *dsi, dcs_write_gce cb, void *handle)
 	return 0;
 }
 
+static void lcm_setbrightness(void *dsi, dcs_write_gce cb, void *handle,
+		unsigned int level);
+
+/*
+ * The PQ library hands over the raw 0..10239 LED level, but the panel takes a
+ * 0..4095 DBV. Above 2047 the panel moves to its HBM bank. Every HBM DBV below
+ * BRIGHTNESS_HBM_MIN is darker than the normal maximum at 2047, so the HBM
+ * range starts there. The old code forced all of 2048..3327 to 3327, which
+ * made a dead step.
+ */
+static unsigned int lcm_map_level(unsigned int level)
+{
+	if (level > BRIGHTNESS_IN_MAX)
+		level = BRIGHTNESS_IN_MAX;
+
+	level = level * BRIGHTNESS_MAX / BRIGHTNESS_IN_MAX;
+
+	if (level > BRIGHTNESS_HALF && level < BRIGHTNESS_HBM_MIN)
+		level = BRIGHTNESS_HBM_MIN;
+
+	return level;
+}
+
+static void lcm_set_level(void *dsi, dcs_write_gce cb, void *handle,
+		unsigned int level)
+{
+	char bl_tb0[] = {0x51, 0x00, 0x00};
+	char hbm_on0[] = {0xF0, 0x5A, 0x5A};
+	char hbm_on1[] = {0x53, 0xE0};
+	char hbm_on2[] = {0xF0, 0xA5, 0xA5};
+
+	if (!cb)
+		return;
+
+	if ((level > 0) && (level < 4))
+		level = 4;
+
+	if (level <= BRIGHTNESS_HALF) {
+		/* 0x53 0x20 and a DBV in the normal bank */
+		flag_hbm = 0;
+		lcm_setbrightness(dsi, cb, handle, level);
+		return;
+	}
+
+	/*
+	 * HBM bank: 0x53 0xE0. The DBV keeps its own scale here, 0x0FFF is the
+	 * fingerprint HBM level, so the level is written as is.
+	 */
+	bl_tb0[1] = level >> 8;
+	bl_tb0[2] = level & 0xFF;
+	if (flag_hbm == 0) {
+		cb(dsi, handle, hbm_on0, ARRAY_SIZE(hbm_on0));
+		cb(dsi, handle, hbm_on1, ARRAY_SIZE(hbm_on1));
+		cb(dsi, handle, hbm_on2, ARRAY_SIZE(hbm_on2));
+		flag_hbm = 1;
+	}
+	cb(dsi, handle, bl_tb0, ARRAY_SIZE(bl_tb0));
+}
+
 static int lcm_setbacklight_cmdq(void *dsi, dcs_write_gce cb,
 		void *handle, unsigned int level)
 {
 	unsigned int mapped_level = 0;
 	unsigned int notify_level = 0;
-	char bl_tb0[] = {0x51, 0x07, 0xFF};
-	char bl_tb1[] = {0x53, 0x20};
-
 	char post_backlight_on0[] = {0xF0, 0x5A,0x5A};
 	char post_backlight_on1[] = {0x29};
 	char post_backlight_on2[] = {0xF0, 0xA5,0xA5};
-	char HBM_ELVSS0[] = {0xF0, 0x5A,0x5A};
-	char HBM_ELVSS1[] = {0xB0, 0xB4, 0x63};
-	char HBM_ELVSS2[] = {0x63, 0xD1, 0x0D, 0x7D, 0xDE, 0x8E, 0x53, 0xEB, 0xEF, 0x29, 0xF9, 0x4F};
-	char HBM_ELVSS3[] = {0xF0, 0xA5, 0xA5};
 
 	if (!cb)
 		return -1;
-	if (level > 2047 && level <= 3327)
-		level = 3327;
-	mapped_level = level;
-	if((mapped_level > 0)&& (mapped_level < 4))
-		mapped_level = 4;
-	bl_tb0[1] = mapped_level >> 8;
-	bl_tb0[2] = mapped_level & 0xFF;
 
-	esd_brightness = mapped_level;
-	if (mapped_level > 1)
-		last_bl_level = mapped_level;
+	if (level > BRIGHTNESS_IN_MAX)
+		level = BRIGHTNESS_IN_MAX;
 
-	pr_err("debug for display panel backlight value,func:=%s,level :=%d, mapped_level := %d\n", __func__, level, mapped_level);
-	if (mapped_level > 1) {
-		notify_level = mapped_level * 2047 / MAX_NORMAL_BRIGHTNESS;
-		lcdinfo_notify(LCM_BRIGHTNESS_TYPE, &notify_level);
-	}
+	if (level == last_input_level)
+		return 0;
+	last_input_level = level;
 
-
-	if(level == 1 || mapped_level == 1){
+	if (level <= 1) {
 		pr_info("enter aod mode, ignore set backlight to 1\n");
 		if (aod_state == 1) {
 			cb(dsi, handle, post_backlight_on0, ARRAY_SIZE(post_backlight_on0));
 			cb(dsi, handle, post_backlight_on1, ARRAY_SIZE(post_backlight_on1));
 			cb(dsi, handle, post_backlight_on2, ARRAY_SIZE(post_backlight_on2));
 		}
-	} else if (level <= BRIGHTNESS_HALF){
-	    if(flag_hbm == 1){
-			bl_tb1[1] = 0x20;
-
-			cb(dsi, handle, bl_tb1, ARRAY_SIZE(bl_tb1));
-			flag_hbm = 0;
-		}
-	    cb(dsi, handle, bl_tb0, ARRAY_SIZE(bl_tb0));
-	} else if(mapped_level > 2047 && mapped_level <= 4095){
-	    if(flag_hbm == 0){
-			bl_tb1[1] = 0xE0;
-			cb(dsi, handle, HBM_ELVSS0, ARRAY_SIZE(HBM_ELVSS0));
-			cb(dsi, handle, HBM_ELVSS1, ARRAY_SIZE(HBM_ELVSS1));
-			cb(dsi, handle, HBM_ELVSS2, ARRAY_SIZE(HBM_ELVSS2));
-			cb(dsi, handle, HBM_ELVSS3, ARRAY_SIZE(HBM_ELVSS3));
-			cb(dsi, handle, bl_tb1, ARRAY_SIZE(bl_tb1));
-			flag_hbm = 1;
-			}
-        pr_info("debug for bl_tb0[0]=0x%x,bl_tb0[1]=0x%x,bl_tb0[2]=0x%x\n", bl_tb0[0],bl_tb0[1],bl_tb0[2]);
-	    cb(dsi, handle, bl_tb0, ARRAY_SIZE(bl_tb0));
+		return 0;
 	}
+
+	mapped_level = lcm_map_level(level);
+	esd_brightness = mapped_level;
+	last_bl_level = mapped_level;
+
+	notify_level = mapped_level * MAX_NORMAL_BRIGHTNESS / BRIGHTNESS_MAX;
+	lcdinfo_notify(LCM_BRIGHTNESS_TYPE, &notify_level);
+
+	lcm_set_level(dsi, cb, handle, mapped_level);
+
 	return 0;
 }
 
@@ -1632,13 +1667,13 @@ static void lcm_restore_backlight(void *dsi, dcs_write_gce cb, void *handle)
 
 	if (level < 4)
 		level = 4;
+	if (level > BRIGHTNESS_MAX)
+		level = BRIGHTNESS_MAX;
 
-	if (level <= BRIGHTNESS_HALF)
-		lcm_setbrightness(dsi, cb, handle, level); /* 0x53 -> 0x20 */
-
-	/* let lcm_setbacklight_cmdq() re-apply the HBM ELVSS bank above 2047 */
 	flag_hbm = 0;
-	lcm_setbacklight_cmdq(dsi, cb, handle, level);
+	lcm_set_level(dsi, cb, handle, level);
+	/* the next request must be applied even if it repeats the last one */
+	last_input_level = BRIGHTNESS_IN_MAX + 1;
 }
 
 static int lcm_set_hbm(void *dsi, dcs_write_gce cb,
